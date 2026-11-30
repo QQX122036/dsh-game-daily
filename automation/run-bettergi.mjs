@@ -16,7 +16,7 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { bettergiLogFile, bettergiReport } from '../lib/bettergi.mjs';
-import { ensureCommissionFlows, parseCommissionTypes, loadCommissionTypes, saveCommissionTypes } from '../lib/bettergi-commission.mjs';
+import { ensureCommissionFlows, parseCommissionTypes, parseCommissionDescs, loadCommissionTypes, saveCommissionTypes, loadCommissionDescs, saveCommissionDescs, writeOneDragonPhase } from '../lib/bettergi-commission.mjs';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -248,8 +248,65 @@ async function main() {
     return done;
   };
 
+  // 跑一条龙的某个阶段（命令行按配置里的 Name 匹配），等收尾标记出现。
+  const runOneDragonPhase = async (phaseName, budgetMin) => {
+    try {
+      killBettergi();
+    } catch {
+      /* ignore */
+    }
+    await sleep(3000);
+    const phaseReader = createLogReader(args.root);
+    phaseReader.read();
+    log(`开始一条龙阶段：startOneDragon ${phaseName}`);
+    const phaseChild = spawn(exe, ['startOneDragon', phaseName], { cwd: args.root, stdio: ['ignore', 'pipe', 'pipe'] });
+    phaseChild.stdout.on('data', (chunk) => process.stdout.write(chunk));
+    phaseChild.stderr.on('data', (chunk) => process.stderr.write(chunk));
+    const deadline = Date.now() + budgetMin * 60 * 1000;
+    let text = '';
+    let lastGrow = Date.now();
+    let done = false;
+    while (Date.now() < deadline) {
+      await sleep(5000);
+      const chunk = phaseReader.read();
+      if (chunk) {
+        text += chunk;
+        lastGrow = Date.now();
+      }
+      if (text.includes(DONE_MARKER)) {
+        done = true;
+        break;
+      }
+      // 进程退出且日志不再增长 → 没有活着的实例（提权重启的父进程退出后，
+      // 新实例会继续写日志；宽限 3 分钟让它写出来）。
+      if (phaseChild.exitCode !== null && Date.now() - lastGrow > 3 * 60 * 1000) {
+        log('一条龙阶段进程已退出且日志不再增长，提前结束这一阶段');
+        break;
+      }
+    }
+    try {
+      killBettergi();
+    } catch {
+      /* ignore */
+    }
+    await sleep(2000);
+    return { done, text };
+  };
+
   if (args.groups.length) {
-    log(`先跑配置组：${args.groups.join('、')}`);
+    // ① 先花体力：历练点里程碑要「消耗 120 体力」才能领，
+    //    领到的历练点才能在冒险家协会把没做的委托秒掉（用户确认的机制）。
+    let staminaText = '';
+    const staminaPhase = writeOneDragonPhase(args.root, args.config, '日常-体力', ['领取邮件', '合成树脂', '自动秘境']);
+    if (staminaPhase) {
+      const phase = await runOneDragonPhase(staminaPhase, groupBudgetMin);
+      staminaText = phase.text;
+      log(`体力阶段：${phase.done ? '完成' : '未收尾'}`);
+    }
+
+    // ② 委托组：历练点脚本负责在冒险家协会用历练点秒委托并领奖，
+    //    社区脚本（AutoCommissionNova）兜底做剩下没秒掉的。
+    log(`再跑配置组：${args.groups.join('、')}`);
     const groupDone = await runGroups(groupBudgetMin);
     if (groupDone) log(`配置组完成：${args.groups.join('、')}`);
     else log(`配置组 ${args.groups.join('、')} 在预算内没有出现收尾标记，继续跑一条龙（委托可能没做完）`);
@@ -267,13 +324,20 @@ async function main() {
         const types = args.stateDir
           ? saveCommissionTypes(args.stateDir, learned)
           : { ...loadCommissionTypes(''), ...learned };
-        const flows = ensureCommissionFlows(args.root, PLUGIN_ROOT, { types });
+        // 委托的完成描述也从日志里认（交互型委托的关键词），
+        // 认过就记住：同名委托的描述是固定的，第二天直接用对的关键词。
+        const learnedDescs = parseCommissionDescs(groupText);
+        const descs = args.stateDir
+          ? saveCommissionDescs(args.stateDir, learnedDescs)
+          : { ...loadCommissionDescs(''), ...learnedDescs };
+        const flows = ensureCommissionFlows(args.root, PLUGIN_ROOT, { types, descs });
         log(
           `委托流程自愈：${JSON.stringify({
             ok: flows.ok,
             flows: flows.flows,
             discovered: flows.discovered,
             types,
+            descs,
             changed: (flows.changed || []).length,
             error: flows.error || '',
           })}`,
@@ -296,6 +360,27 @@ async function main() {
       log(again ? '重跑完成' : '重跑仍未出现收尾标记');
       heal();
     }
+
+    // ③ 委托做完后，一条龙的「领取每日奖励」才领得到（要 4/4 次委托奖励）。
+    let rewardText = '';
+    const rewardPhase = writeOneDragonPhase(args.root, args.config, '日常-奖励', ['领取每日奖励', '领取尘歌壶奖励']);
+    if (rewardPhase) {
+      const phase = await runOneDragonPhase(rewardPhase, Math.min(groupBudgetMin, 30));
+      rewardText = phase.text;
+      log(`领奖阶段：${phase.done ? '完成' : '未收尾'}`);
+    }
+
+    // ④ 出报告：体力阶段 + 委托组 + 领奖阶段的日志一起给解析器。
+    const report = bettergiReport({
+      gameId: args.gameId,
+      mode: args.mode,
+      runId: args.runId,
+      exitCode: 0,
+      startedAt,
+      logText: [staminaText, groupText, rewardText].filter(Boolean).join('\n'),
+    });
+    process.stdout.write(`##REPORT ${JSON.stringify(report)}\n`);
+    process.exit(0);
   }
 
   // 3) 跑一条龙（冷启动会自己拉起游戏）
